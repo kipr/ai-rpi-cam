@@ -434,6 +434,15 @@ static void YUV_to_JPEG(const uint8_t *input, StreamInfo const &info, const int 
 		throw std::runtime_error("unsupported YUV format in JPEG encode");
 }
 
+void YUV_to_JPEG_t(const uint8_t *input, StreamInfo const &info, const int output_width, const int output_height,
+        const int quality, const unsigned int restart, uint8_t *&jpeg_buffer, jpeg_mem_len_t &jpeg_len)
+{
+	YUV_to_JPEG(input, info, output_width, output_height,
+        quality, restart, jpeg_buffer, jpeg_len);
+}
+
+
+
 static void create_exif_data(std::vector<libcamera::Span<uint8_t>> const &mem, StreamInfo const &info,
 							 ControlList const &metadata, std::string const &cam_model, StillOptions const *options,
 							 uint8_t *&exif_buffer, unsigned int &exif_len, uint8_t *&thumb_buffer,
@@ -596,7 +605,7 @@ void jpeg_save(std::vector<libcamera::Span<uint8_t>> const &mem, StreamInfo cons
 
 		jpeg_mem_len_t jpeg_len;
 		YUV_to_JPEG((uint8_t *)(mem[0].data()), info, info.width, info.height, options->Get().quality,
-					options->Get().restart, jpeg_buffer, jpeg_len);
+					options->Get().restart,jpeg_buffer, jpeg_len);
 		LOG(2, "JPEG size is " << jpeg_len);
 
 		// Write everything out.

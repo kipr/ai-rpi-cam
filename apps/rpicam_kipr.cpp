@@ -31,9 +31,7 @@ using namespace std::placeholders;
 
 // Some keypress/signal handling.
 
-KIPRnet app;
-
-void HandleTCPClient(int connfd);
+void HandleTCPClient(int connfd, KIPRnet &app);
 
 static int signal_received;
 static void default_signal_handler(int signal_number)
@@ -83,9 +81,6 @@ static int get_colourspace_flags(std::string const &codec)
 static void event_loop(KIPRnet &app)
 {
 	VideoOptions const *options = app.GetOptions();
-	std::unique_ptr<Output> output = std::unique_ptr<Output>(Output::Create(options));
-	app.SetEncodeOutputReadyCallback(std::bind(&Output::OutputReady, output.get(), _1, _2, _3, _4));
-	app.SetMetadataReadyCallback(std::bind(&Output::MetadataReady, output.get(), _1));
 
 	app.OpenCamera();
 	app.ConfigureVideo(get_colourspace_flags(options->Get().codec));
@@ -103,9 +98,12 @@ static void event_loop(KIPRnet &app)
 	signal(SIGPIPE, default_signal_handler);
 	pollfd p[1] = { { STDIN_FILENO, POLLIN, 0 } };
 
-	for (unsigned int count = 0; ; count++)
+	for (unsigned int count = 0; /*count < 1000*/ ; count++)
 	{
+		auto start = std::chrono::high_resolution_clock::now();
 		RPiCamEncoder::Msg msg = app.Wait();
+		auto now = std::chrono::high_resolution_clock::now();
+
 		if (msg.type == RPiCamApp::MsgType::Timeout)
 		{
 			LOG_ERROR("ERROR: Device timeout detected, attempting a restart!!!");
@@ -118,11 +116,10 @@ static void event_loop(KIPRnet &app)
 		else if (msg.type != RPiCamEncoder::MsgType::RequestComplete)
 			throw std::runtime_error("unrecognised message!");
 		int key = get_key_or_signal(options, p);
-		if (key == '\n')
-			output->Signal();
+		int elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
 
-		LOG(2, "Viewfinder frame " << count);
-		auto now = std::chrono::high_resolution_clock::now();
+		LOG(2, elapsed_ms << "***New frame seq: " << count);
+
 		bool timeout = !options->Get().frames && options->Get().timeout &&
 					   ((now - start_time) > options->Get().timeout.value);
 		bool frameout = options->Get().frames && count >= options->Get().frames;
@@ -132,11 +129,12 @@ static void event_loop(KIPRnet &app)
 				LOG(1, "Halting: reached timeout of " << options->Get().timeout.get<std::chrono::milliseconds>()
 													  << " milliseconds.");
 			LOG(1, "Stopping AI camera interface"); fflush(NULL);
+			app.abort_video_ = true;
 			app.StopCamera(); // stop complains if encoder very slow to close
-			app.StopEncoder();
 			return;
 		}
 		CompletedRequestPtr &completed_request = std::get<CompletedRequestPtr>(msg.payload);
+
 		if (!app.KIPRencode(completed_request, app.VideoStream()))
 		{
 			// Keep advancing our "start time" if we're still waiting to start recording (e.g.
@@ -144,22 +142,39 @@ static void event_loop(KIPRnet &app)
 			start_time = now;
 			count = 0; // reset the "frames encoded" counter too
 		}
-		app.ShowPreview(completed_request, app.VideoStream());
 	}
+	app.abort_video_ = true;
+	app.StopCamera();
+	return;
 }
 
-void CommandLoop();
+void CommandLoop(KIPRnet &app);
 std::thread command_thread_;
+bool command_thread_active;
 
-void startCommandLoop()
+void startCommandLoop(KIPRnet &app)
 {
-	command_thread_ = std::thread(&CommandLoop);
+	command_thread_active = true;
+	command_thread_ = std::thread(&CommandLoop, std::ref(app));
 	LOG(1, "Command Loop Thread started");
 }
 
-void CommandLoop()
+int sockfd;
+
+void stopCommandLoop()
 {
-	int sockfd, connfd;
+	LOG(2, "stopCommandLoop - Stopping command thread");
+	command_thread_active = false;
+	shutdown(sockfd, SHUT_RDWR);
+	close(sockfd);
+
+	command_thread_.join();
+	LOG(2, "stopCommandLoop - Command thread stopped");
+}
+
+void CommandLoop(KIPRnet &app)
+{
+	int connfd;
 
 	in_addr in_addr_any;
 
@@ -203,7 +218,10 @@ void CommandLoop()
 
 	for (;;)
 	{
+		if(!command_thread_active)
+			break;
 		connfd = accept(sockfd, (struct sockaddr *) &cli, &len);
+
 		if(connfd < 0)
 		{
 			LOG_ERROR("CommandLoop - server accept failed");
@@ -211,8 +229,8 @@ void CommandLoop()
 			continue;
 		}
 
-
-		HandleTCPClient(connfd);
+		LOG(1, "CommandLoop - Connect from Botball Controller");
+		HandleTCPClient(connfd, app);
 	}
 }
 
@@ -238,7 +256,7 @@ unsigned short getForeignPort(int sockDesc) {
 }
 
 
-void HandleTCPClient(int connfd)
+void HandleTCPClient(int connfd, KIPRnet &app)
 {
 
         char buffer[MAX_UDP_BUFF_LEN]; // receive buffer
@@ -288,17 +306,18 @@ for(;;)
 
 int main(int argc, char *argv[])
 {
-
 	// initialize command variables
+{
+	KIPRnet app;
+
 
 /*DEBUG*/std::cout << cv::getBuildInformation() << std::endl;
 
 	try
 	{
-//	RPiCamEncoder app;
 		VideoOptions *options = app.GetOptions();
 
-		startCommandLoop();
+		startCommandLoop(app);
 
 		if (options->Parse(argc, argv))
 		{
@@ -313,5 +332,10 @@ int main(int argc, char *argv[])
 		LOG_ERROR("ERROR: *** " << e.what() << " ***");
 		return -1;
 	}
+
+	/* program exit steps */
+
+	stopCommandLoop();
+}
 	return 0;
 }

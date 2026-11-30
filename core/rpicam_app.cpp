@@ -611,6 +611,7 @@ void RPiCamApp::ConfigureVideo(unsigned int flags)
 
 void RPiCamApp::Teardown()
 {
+	LOG(2, "RPICamApp - Teardown");
 	stopPreview();
 
 	post_processor_.Teardown();

@@ -85,7 +85,7 @@ public:
 	std::string bbox_normalization_;
 
 	KIPRPostProcessingStage(RPiCamApp *app);
-	~KIPRPostProcessingStage();
+	~KIPRPostProcessingStage() override;
 
 	void Read(boost::property_tree::ptree const &params) override;
 
@@ -101,8 +101,8 @@ public:
 
 protected:
 	libcamera::Rectangle full_sensor_resolution_ = libcamera::Rectangle(0, 0, 4056, 3040);
-	libcamera::Stream *output_stream_;
-	libcamera::Stream *raw_stream_;
+	libcamera::Stream *output_stream_ = nullptr;
+	libcamera::Stream *raw_stream_ = nullptr;
 
 private:
 	void doProgressBar();

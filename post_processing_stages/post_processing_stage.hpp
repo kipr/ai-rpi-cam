@@ -35,7 +35,7 @@ class PostProcessingStage
 public:
 	PostProcessingStage(RPiCamApp *app);
 
-	virtual ~PostProcessingStage();
+	virtual ~PostProcessingStage() = default;
 
 	virtual char const *Name() const = 0;
 

@@ -93,10 +93,9 @@ KIPRPostProcessingStage::KIPRPostProcessingStage(RPiCamApp *app)
 	SetInferenceRoiAbs({ 0, 0, 4056, 3040 });
 }
 
-KIPRPostProcessingStage::~KIPRPostProcessingStage()
+KIPRPostProcessingStage::~KIPRPostProcessingStage() 
 {
-	if (device_fd_ >= 0)
-		close(device_fd_);
+	LOG(2, "~KIPRPostProcessingStage");
 }
 
 void KIPRPostProcessingStage::Read(boost::property_tree::ptree const &params)
