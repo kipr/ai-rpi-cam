@@ -1,13 +1,15 @@
 
-
 #include "encoder/KIPRnet.hpp"
 
 #include "post_processing_stages/object_detect.hpp"
+#include "image/image.hpp"
 
 #include <opencv4/opencv2/core/core.hpp>
 #include <opencv4/opencv2/highgui/highgui.hpp>
 #include <opencv4/opencv2/imgproc/imgproc.hpp>
 #include <opencv4/opencv2/opencv.hpp>
+
+#include <chrono>
 
 extern "C"
 {
@@ -24,38 +26,22 @@ using namespace std;
 
 /*debug */void HexDump(const void* mem, unsigned int size);
 
-
-#define VIDEO_CODEC "libx264"
-
 KIPRnet::KIPRnet() : abort_video_(false)
 {
 	video_thread_ = std::thread(&KIPRnet::videoThread, this);
-
-	const AVCodec *codec = avcodec_find_encoder_by_name(VIDEO_CODEC);
-
-        if (!codec)
-                throw std::runtime_error("libav: cannot find video encoder " );
-
-        codec_ctx_[Video] = avcodec_alloc_context3(codec);
-        if (!codec_ctx_[Video])
-                throw std::runtime_error("libav: Cannot allocate video context");
-
-//        codec_ctx_[Video]->width = info.width;
-//        codec_ctx_[Video]->height = info.height;
-        // usec timebase
-        codec_ctx_[Video]->time_base = { 1, 1000 * 1000 };
-        codec_ctx_[Video]->sw_pix_fmt = AV_PIX_FMT_YUV420P;
-        codec_ctx_[Video]->pix_fmt = AV_PIX_FMT_YUV420P;
+	video_thread_send = std::thread(&KIPRnet::videoThread_send, this);
 
 	header_count = 0;
 
-	LOG(2, "KIPRnet init completed");
+	LOG(1, "KIPRnet init completed");
 }
 
 KIPRnet::~KIPRnet()
 {
+	LOG(1, "KIPRnet - ~KIPRnet called");
 	abort_video_ = true;
 	video_thread_.join();
+	video_thread_send.join();
 }
 
 bool KIPRnet::KIPRencode(CompletedRequestPtr &completed_request, Stream *stream)
@@ -64,17 +50,11 @@ bool KIPRnet::KIPRencode(CompletedRequestPtr &completed_request, Stream *stream)
 	FrameBuffer *buffer = completed_request->buffers[stream];
 	BufferReadSync r(this, buffer);
 	libcamera::Span span = r.Get()[0];
-	void *mem = span.data();
+	uint8_t *mem = span.data();
 	if (!buffer || !mem)
 		throw std::runtime_error("no buffer to encode");
 	auto ts = completed_request->metadata.get(controls::SensorTimestamp);
 	int64_t timestamp_ns = ts ? *ts : buffer->metadata().timestamp;
-#ifdef NONEEDED
-	{
-		std::lock_guard<std::mutex> lock(encode_buffer_queue_mutex_);
-		encode_buffer_queue_.push(completed_request); // creates a new reference
-	}
-#endif
 
 	/* get detected objects */
 
@@ -85,7 +65,7 @@ bool KIPRnet::KIPRencode(CompletedRequestPtr &completed_request, Stream *stream)
 	int object_count = detections.size();
 
 	header_buf * header_buff = new header_buf;
-	header_buff->length = (2 * sizeof(int)) + (object_count * sizeof(object_detection));
+	header_buff->length = (2 * sizeof(int)) + (object_count * sizeof(object_detection) + sizeof(uint16_t));
 	header_buff->buffer = new char[header_buff->length];
 
 	header_count++;
@@ -119,53 +99,33 @@ bool KIPRnet::KIPRencode(CompletedRequestPtr &completed_request, Stream *stream)
 		object_struct->name_len = name_size;
 
 		count++;
-
         }
-
 	EncodeBuffer(buffer->planes()[0].fd.get(), span.size(), mem, info, timestamp_ns / 1000, header_buff);
 
 	// Tell our caller that encoding is underway.
 	return true;
 }
 
-void KIPRnet::EncodeBuffer(int fd, size_t size, void *mem, StreamInfo const &info, int64_t timestamp_us, header_buf* header_buf)
+/* used frame by the sw detect emech */
+#define FRAME_HEIGHT 480
+#define FRAME_WIDTH 640
+#define FRAME_INTERVAL (1000 / 30) 
+#define PACK_SIZE 4096 //udp pack size; note that OSX limits < 8100 bytes
+#define ENCODE_QUALITY 95
+
+void KIPRnet::EncodeBuffer(int fd, size_t size, const uint8_t *mem, StreamInfo const info, int64_t timestamp_us, header_buf* header_buf)
 {
-#ifdef OBJDECTION
-	//std::vector<Detection> detections;
+	AI_Frame * frame = new AI_Frame{info, mem, header_buf, timestamp_us, FRAME_WIDTH, FRAME_HEIGHT};
 
-	//completed_request->post_process_metadata.Get("object_detect.results", detections);
-
-#endif
-	AVFrame *frame = av_frame_alloc();
-	if (!frame)
-		throw std::runtime_error("libav: could not allocate AVFrame");
-	if (!video_start_ts_)
-		video_start_ts_ = timestamp_us;
-
-	frame->format = codec_ctx_[Video]->pix_fmt;
-	frame->width = info.width;
-	frame->height = info.height;
-	frame->linesize[0] = info.stride;
-	frame->linesize[1] = frame->linesize[2] = info.stride >> 1;
-	frame->pts = timestamp_us - video_start_ts_ ;
-
-	frame->buf[0] = av_buffer_create((uint8_t *)mem, size, &KIPRnet::releaseBuffer, this, 0);
-	av_image_fill_pointers(frame->data, AV_PIX_FMT_YUV420P, frame->height, frame->buf[0]->data, frame->linesize);
-	av_frame_make_writable(frame);
-
-
-	std::scoped_lock<std::mutex> lock(video_mutex_);
+	std::unique_lock<std::mutex> lock(video_mutex_);
 	while(!frame_queue_.empty())
 	{	
+		AI_Frame * frameAV = frame_queue_.front();
 		frame_queue_.pop();
-	}
-	while(!header_queue_.empty())
-	{
-		header_queue_.pop();
+		delete frameAV;
 	}
 	frame_queue_.push(frame);
-	header_queue_.push(header_buf);
-	video_cv_.notify_all();
+	lock.unlock();
 }
 
 /* used frame by the sw detect emech */
@@ -175,107 +135,150 @@ void KIPRnet::EncodeBuffer(int fd, size_t size, void *mem, StreamInfo const &inf
 #define PACK_SIZE 4096 //udp pack size; note that OSX limits < 8100 bytes
 #define ENCODE_QUALITY 95
 
+// Fast byte-by-byte CRC calculation using the lookup table
+uint16_t KIPRnet::compute_crc16_fast(const uint8_t* data, size_t length) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < length; ++i) {
+        uint8_t index = static_cast<uint8_t>((crc >> 8) ^ data[i]);
+        crc = static_cast<uint16_t>((crc << 8) ^ CRC16_TABLE[index]);
+    }
+    return crc;
+}
+
 void KIPRnet::videoThread()
 {
-	//AVPacket *pkt = av_packet_alloc();
-	AVFrame *frameAV = nullptr;
-	struct header_buf * header_buffer = nullptr;
+	struct AI_Frame * frameAV = nullptr;
 
 	while (true)
 	{
+		// Must check the abort first, to allow items in the output
+		// queue to have a callback.
+		while(true)
 		{
-			std::unique_lock<std::mutex> lock(video_mutex_);
-			while (true)
+			 std::unique_lock<std::mutex> lock(video_mutex_);
+			if (abort_video_ && frame_queue_.empty())
 			{
-				using namespace std::chrono_literals;
-				// Must check the abort first, to allow items in the output
-				// queue to have a callback.
-				if (abort_video_ && frame_queue_.empty())
-					goto done;
-
-				if (!frame_queue_.empty())
-				{
-					frameAV = frame_queue_.front();
-					frame_queue_.pop();
-					header_buffer = header_queue_.front();
-					header_queue_.pop();
-					break;
-				}
-				else
-					video_cv_.wait_for(lock, 200ms);
+				LOG_ERROR("Abort video and frame queue empty");
+				lock.unlock();
+				goto done;
 			}
+
+			if (!frame_queue_.empty())
+			{
+				frameAV = frame_queue_.front();
+				frame_queue_.pop();
+				if(abort_video_)
+				{
+					delete frameAV;
+					lock.unlock();
+					goto done;
+				}
+				lock.unlock();
+				break;
+			}
+			lock.unlock();
+			std::this_thread::yield();
 		}
 
-		//convert AVFrame to opencv CV::MAT
+		uint8_t *jpeg_buffer = NULL;
+		jpeg_mem_len_t jpeg_len = 0;
 
-		//************************************
-		// Method:    avframeToCvmat
-		// Access:    public
-		// Returns:   cv::Mat
-		// Qualifier:
-		// Parameter: const AVFrame * frame
-		// Description: AVFrame转MAT
-		//**********************************
+		YUV_to_JPEG_t(frameAV->mem, frameAV->info, frameAV->width, frameAV->height,
+			ENCODE_QUALITY, /*restart*/ 0, jpeg_buffer, jpeg_len);
 
-		int width = frameAV->width;
-		int height = frameAV->height;
-		cv::Mat frameMAT(height, width, CV_8UC3), send;
-		std::vector<uchar> encoded;
-		int cvLinesizes[1];
-		cvLinesizes[0] = frameMAT.step1();
+		/*send to videoThread_send*/
 
-		SwsContext *conversion = sws_getContext(width, height, (AVPixelFormat)frameAV->format, width, height,
-							AVPixelFormat::AV_PIX_FMT_BGR24, SWS_FAST_BILINEAR, NULL, NULL, NULL);
-		sws_scale(conversion, frameAV->data, frameAV->linesize, 0, height, &frameMAT.data, cvLinesizes);
-		sws_freeContext(conversion);
+		Video_Send * send_frame = new Video_Send(/*frameAV, jpeg_buffer, jpeg_len*/);
 
-		int jpegqual = ENCODE_QUALITY; // Compression Parameter
-		UDPSocket sock;
+		send_frame->frameAV = frameAV;
+		send_frame->jpeg_buffer = jpeg_buffer;
+		send_frame->jpeg_size = jpeg_len;
+		send_frame->CRC = compute_crc16_fast(send_frame->jpeg_buffer, send_frame->jpeg_size);
 
-		if (frameMAT.size().width == 0)
-			continue; //simple integrity check; skip erroneous data...
+		std::unique_lock<std::mutex> lock_send(video_mutex_send);
+		while(!frame_queue_send.empty())
+		{ 
+			Video_Send * frameAV = frame_queue_send.front();
+			frame_queue_send.pop();
+			delete frameAV;
+		}
+		frame_queue_send.push(send_frame);
+		lock_send.unlock();
+	}
+done:
+	LOG(2, "VideoThread Done");
+	deinitOutput();
+}
 
-		resize(frameMAT, send, cv::Size(FRAME_WIDTH, FRAME_HEIGHT), 0, 0, cv::INTER_LINEAR);
-		std::vector<int> compression_params;
-		compression_params.push_back(cv::IMWRITE_JPEG_QUALITY);
-		compression_params.push_back(jpegqual);
-		imencode(".jpg", send, encoded, compression_params);
-		//imencode(".png", send, encoded, compression_params);
+void KIPRnet::videoThread_send()
+{
+	struct Video_Send * VideoSend = nullptr;
+	UDPSocket sock;
 
-		int total_pack = 1 + (encoded.size() - 1) / PACK_SIZE;
-		int image_size = encoded.size();
+	while(true)
+	{
 
-/*debug*/       int object_count;
-		memcpy(&object_count, header_buffer->buffer + sizeof(int), sizeof(int));
+	/*receive from videoThread */
 
-		//memcpy(header_buffer->buffer, &total_pack, sizeof(int));
-		memcpy(header_buffer->buffer, &image_size, sizeof(int));
-
-		sock.sendTo(header_buffer->buffer, header_buffer->length, "192.168.1.1", 9000);
-		LOG(2, "KIPR - sending frame " << total_pack << " object_count: " << object_count << " Header size: " << header_buffer->length << " image_size: " << image_size << " header_seq " << header_buffer->header_seq);
-
-/*DEBUG*/	//HexDump(&encoded[0], 16);
-		if (video_output == 1)
+		while(true)
 		{
+			std::unique_lock<std::mutex> lock(video_mutex_send);
+			// Must check the abort first, to allow items in the output
+			// queue to have a callback.
+			if (abort_video_ && frame_queue_send.empty())
+			{
+				LOG_ERROR("Abort video and frame queue empty");
+				lock.unlock();
+				goto done;
+			}
+
+			if (!frame_queue_send.empty())
+			{
+				VideoSend = frame_queue_send.front();
+				frame_queue_send.pop();
+				if(abort_video_)
+				{
+					delete VideoSend;
+					lock.unlock();
+					goto done;
+				}
+			lock.unlock();
+			break;
+			}
+			lock.unlock();
+			std::this_thread::yield();
+		}
+
+		int total_pack = 1 + (VideoSend->jpeg_size - 1) / PACK_SIZE;
+
+		int object_count;
+		memcpy(&object_count, VideoSend->frameAV->header_buf->buffer + sizeof(int), sizeof(int));
+		memcpy(VideoSend->frameAV->header_buf->buffer, &VideoSend->jpeg_size, sizeof(int));
+		memcpy(VideoSend->frameAV->header_buf->buffer + 2*sizeof(int) + (object_count * sizeof(object_detection)), &VideoSend->CRC, sizeof(VideoSend->CRC));
+ 
+		sock.sendTo(VideoSend->frameAV->header_buf->buffer, VideoSend->frameAV->header_buf->length, "192.168.1.1", 9000);
+ 
+/*DEBUG*/       //HexDump(&jpeg_buffer[0], 16);
+		if (video_output == 1)
+		{ 
 			for (int i = 0; i < total_pack; i++)
 			{
 				int packet_size;
 				packet_size = PACK_SIZE;
 
-				sock.sendTo(&encoded[i * PACK_SIZE], packet_size, "192.168.1.1", 9000);
+				sock.sendTo(&VideoSend->jpeg_buffer[i * PACK_SIZE], packet_size, "192.168.1.1", 9000);
 			}
 		}
-		av_frame_free(&frameAV);
-		free(header_buffer->buffer);
-		free(header_buffer);
+		LOG(2, "***videoThread -frame sent " << total_pack << " object_count: " << object_count << " Header size: " << VideoSend->frameAV->header_buf->length << " jpeg_len: " << VideoSend->jpeg_size << " header_seq " << VideoSend->frameAV->header_buf->header_seq);
+		delete VideoSend;
 	}
-
 done:
-	deinitOutput();
+	LOG(1, "videoThread_send done");
 }
 
 void KIPRnet::deinitOutput()
 {
+	LOG(1, "deinitOutput called");
 }
 
 extern "C" void KIPRnet::releaseBuffer(void *opaque, uint8_t *data)

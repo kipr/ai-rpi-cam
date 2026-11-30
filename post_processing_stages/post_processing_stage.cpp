@@ -6,12 +6,9 @@
  */
 
 #include "post_processing_stage.hpp"
+#include <iostream>
 
 PostProcessingStage::PostProcessingStage(RPiCamApp *app) : app_(app)
-{
-}
-
-PostProcessingStage::~PostProcessingStage()
 {
 }
 

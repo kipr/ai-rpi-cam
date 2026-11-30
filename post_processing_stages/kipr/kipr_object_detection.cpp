@@ -124,7 +124,7 @@ bool ObjectDetection::Process(CompletedRequestPtr &completed_request)
 	auto scaler_crop = completed_request->metadata.get(controls::ScalerCrop);
 	if (!raw_stream_ || !scaler_crop)
 	{
-		LOG_ERROR("Must have RAW stream and scaler crop available to get sensor dimensions!");
+		LOG_ERROR("MObjectDetection::Process must have RAW stream and scaler crop available to get sensor dimensions!");
 		return false;
 	}
 
@@ -177,7 +177,7 @@ bool ObjectDetection::Process(CompletedRequestPtr &completed_request)
 
 	if (objects.size())
 {
-		LOG(1, "KIPR object_detect.results " << objects.size());
+		LOG(1, "ObjectDetection::Process - KIPR object_detect.results " << objects.size());
 		completed_request->post_process_metadata.Set("object_detect.results", objects);
 }
 
@@ -219,7 +219,7 @@ static int createObjectDetectionData(ObjectDetectionOutput &output, const std::v
 	unsigned int num_detections = data.at(count);
 	if (num_detections > total_detections)
 	{
-		LOG(1, "Unexpected value for num_detections: " << num_detections << ", setting it to " << total_detections);
+		LOG(1, "createObjectDetectionData - Unexpected value for num_detections: " << num_detections << ", setting it to " << total_detections);
 		num_detections = total_detections;
 	}
 
@@ -349,6 +349,7 @@ void ObjectDetection::filterOutputObjects(std::vector<Detection> &objects)
 
 static PostProcessingStage *Create(RPiCamApp *app)
 {
+	LOG(2, "ObjectDetection created");
 	return new ObjectDetection(app);
 }
 

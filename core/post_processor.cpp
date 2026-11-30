@@ -99,7 +99,7 @@ void PostProcessor::Read(std::string const &filename)
 			PostProcessingStage *stage = createPostProcessingStage(key_and_value.first.c_str());
 			if (stage)
 			{
-				LOG(1, "Reading post processing stage \"" << key_and_value.first << "\"");
+				LOG(1, "Reading post processing stage \"" << key_and_value.first << "\"" << stage );
 				stage->Read(key_and_value.second);
 				stages_.push_back(StagePtr(stage));
 			}

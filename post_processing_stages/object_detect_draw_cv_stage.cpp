@@ -22,6 +22,7 @@ class ObjectDetectDrawCvStage : public PostProcessingStage
 {
 public:
 	ObjectDetectDrawCvStage(RPiCamApp *app) : PostProcessingStage(app) {}
+	~ObjectDetectDrawCvStage(){}
 
 	char const *Name() const override;
 
